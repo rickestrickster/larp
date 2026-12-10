@@ -23,10 +23,12 @@
 //! translated first. If the pass is not finished then, the submitting thread stands for it
 //! (counted); a frame that asks nothing drops the list unsent at the next present.
 //!
-//! What changes for the picture: the pass looks at the slots the title wrote up to the
-//! present before the frame, not up to the moment its first such draw was translated (about a
-//! fifth of a frame's 13,500 slot records were written by then; the rest were seen a frame
-//! late already). The memory itself is read when the pass's list is submitted, as before.
+//! The worker sees slots as of its pass. Before its list is submitted, the submitting thread
+//! catches up slots since written, released or whose backing copy changed, and adds refreshes
+//! for their current ranges to the same list. Otherwise the first draws could read stale
+//! buffers for a frame (for example a character's skinning buffers after a change of clothes).
+//! Bytes are still read during submission, not during the ahead pass. Changes after the
+//! first consuming submission are subject to the same once-a-frame rule as the inline pass.
 //!
 //! A heap first seen, or a frame the thread here did not begin a pass for, takes the pass
 //! inside the list as before.
@@ -59,11 +61,38 @@ struct State {
     /// The frame under way has a pass of the thread here: asked, being made, ready or sent.
     covered: bool,
     /// The pass made and not sent: its host list.
-    ready: Option<Detached>,
+    ready: Option<Ready>,
 }
 
-// SAFETY: D3D12 objects are free-threaded; the host list in `ready` is touched by the thread
-// that takes it out, alone.
+struct Ready {
+    list: Detached,
+    /// The heap actually used by the ahead worker, with a reference that also keeps it live
+    /// during the catch-up. The ordered, recording-time pass does not need a catch-up.
+    heap: Option<KeptHeap>,
+}
+
+struct KeptHeap(usize);
+
+impl KeptHeap {
+    /// The caller holds a reference to this title heap.
+    fn retain(heap: usize) -> Self {
+        crate::object::add_ref(heap as This);
+        Self(heap)
+    }
+
+    fn get(&self) -> &crate::descriptor::Heap {
+        crate::descriptor::heap(self.0 as This)
+    }
+}
+
+impl Drop for KeptHeap {
+    fn drop(&mut self) {
+        crate::object::release_boxed::<crate::descriptor::Heap>(self.0 as This);
+    }
+}
+
+// SAFETY: D3D12 objects are free-threaded; a list in `ready` is touched by the thread that
+// takes it out, alone. Its heap is reference counted.
 unsafe impl Send for State {}
 
 static STATE: Mutex<State> = Mutex::new(State { frame: u64::MAX, heap: 0, asked: false, running: false, covered: false, ready: None });
@@ -74,8 +103,9 @@ static MADE: Condvar = Condvar::new();
 
 /// Since the last report: passes made, their microseconds, lists sent, lists dropped unsent,
 /// times a submitting thread stood for a pass and their microseconds (and the longest), asks
-/// served by a pass of ours, asks that took the pass inside their list.
-static STATS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+/// served by a pass of ours, asks that took the pass inside their list, slots caught up
+/// at submission and the time spent catching up.
+static STATS: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
 const PASSES: usize = 0;
 const PASS_US: usize = 1;
 const SENT: usize = 2;
@@ -85,6 +115,8 @@ const STOOD_US: usize = 5;
 const STOOD_MOST: usize = 6;
 const SERVED: usize = 7;
 const INSIDE: usize = 8;
+const LATE_SLOTS: usize = 9;
+const LATE_US: usize = 10;
 
 fn state() -> MutexGuard<'static, State> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
@@ -139,10 +171,10 @@ pub(crate) fn made_in_order(heap: &crate::descriptor::Heap, host: &crate::descri
         st.running = true;
         st.ready.take()
     };
-    if let Some(list) = unsent {
+    if let Some(ready) = unsent {
         // (The frame before had no submission with a list that asked.)
         STATS[DROPPED].fetch_add(1, Relaxed);
-        crate::list::recycle(vec![list], &[]);
+        crate::list::recycle(vec![ready.list], &[]);
     }
     let began = Instant::now();
     let made = crate::list::spare_list().map(|list| {
@@ -152,7 +184,7 @@ pub(crate) fn made_in_order(heap: &crate::descriptor::Heap, host: &crate::descri
         }
         crate::draw::State::heap_pass(heap, host, &list);
         list.close();
-        Detached::own(list)
+        Ready { list: Detached::own(list), heap: None }
     });
     STATS[PASSES].fetch_add(1, Relaxed);
     STATS[PASS_US].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
@@ -201,34 +233,38 @@ fn serve() {
             }
             st.asked = false;
             st.running = true;
-            st.heap
+            KeptHeap::retain(st.heap)
         };
         // bandaid (`LARP_CHAIN_PRIO`): at the level found now.
         crate::front::chain_thread();
         crate::front::refresh_levels();
         let began = Instant::now();
-        let made = make(heap as This);
+        let object = heap.0;
+        let made = make(heap.get()).map(|list| Ready { list, heap: Some(heap) });
         STATS[PASSES].fetch_add(1, Relaxed);
         STATS[PASS_US].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
-        {
+        let unused = {
             let mut st = state();
             st.running = false;
-            st.ready = made;
-            if st.ready.is_none() {
+            if st.heap == object && st.covered {
+                st.covered = made.is_some();
+                st.ready = made;
+                None
+            } else {
                 st.covered = false;
+                made
             }
-        }
+        };
         MADE.notify_all();
+        if let Some(ready) = unused {
+            STATS[DROPPED].fetch_add(1, Relaxed);
+            crate::list::recycle(vec![ready.list], &[]);
+        }
     }
 }
 
 /// One pass for `heap`, into a host list of its own: the list, closed.
-fn make(heap: This) -> Option<Detached> {
-    if heap.is_null() {
-        return None;
-    }
-    // (Alive: a reference is held, [`serves`].)
-    let heap = crate::descriptor::heap(heap);
+fn make(heap: &crate::descriptor::Heap) -> Option<Detached> {
     let host = heap.host()?;
     let list = crate::list::spare_list()?;
     list.reset();
@@ -256,13 +292,7 @@ pub(crate) fn serves(heap: usize) -> bool {
         st.covered = false;
         drop(st);
         if before != 0 {
-            // SAFETY: an object of the layer's the reference above was taken on: its function
-            // table begins as IUnknown's, Release third.
-            unsafe {
-                let table = *(before as *const *const [usize; 3]);
-                let release: extern "system" fn(This) -> u32 = std::mem::transmute((*table)[2]);
-                release(before as This);
-            }
+            drop(KeptHeap(before));
         }
         STATS[INSIDE].fetch_add(1, Relaxed);
         return false;
@@ -294,9 +324,9 @@ pub(crate) fn kick() {
         unsent
     };
     WORK.notify_one();
-    if let Some(list) = unsent {
+    if let Some(ready) = unsent {
         STATS[DROPPED].fetch_add(1, Relaxed);
-        crate::list::recycle(vec![list], &[]);
+        crate::list::recycle(vec![ready.list], &[]);
     }
 }
 
@@ -342,11 +372,23 @@ pub(crate) fn before(lists: &[This]) -> Option<Detached> {
         STATS[STOOD_US].fetch_add(us, Relaxed);
         STATS[STOOD_MOST].fetch_max(us, Relaxed);
     }
-    let list = st.ready.take();
-    if list.is_some() {
-        STATS[SENT].fetch_add(1, Relaxed);
+    // The matching heap may have changed while we waited for the worker.
+    if !st.covered && !order() {
+        return None;
     }
-    list
+    let ready = st.ready.take()?;
+    drop(st);
+    if let Some(heap) = &ready.heap {
+        let heap = heap.get();
+        if let Some(host) = heap.host() {
+            let began = Instant::now();
+            let slots = crate::draw::State::heap_late_changes(heap, host, ready.list.host());
+            STATS[LATE_SLOTS].fetch_add(slots as u64, Relaxed);
+            STATS[LATE_US].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+        }
+    }
+    STATS[SENT].fetch_add(1, Relaxed);
+    Some(ready.list)
 }
 
 /// With the frame line: over `frames` frames since the last.
@@ -359,7 +401,7 @@ pub(crate) fn report(frames: f64) {
         "bandaid heap ahead (LARP_HEAP_AHEAD), a frame: {:.2} passes made into a list of their own, {:.2} ms each; {:.2} of their \
          lists sent ahead of the first list that asked, {:.2} dropped unsent; submitting threads stood for a pass {:.2} times, \
          {:.2} ms (longest {:.1}); lists that asked: {:.1} served by a pass made elsewhere, {:.1} made the pass themselves or \
-         found it made inside a list",
+         found it made inside a list; late changes: {:.1} slots, {:.2} ms per frame",
         v[PASSES] / frames,
         if v[PASSES] > 0.0 { v[PASS_US] / 1000.0 / v[PASSES] } else { 0.0 },
         v[SENT] / frames,
@@ -369,5 +411,7 @@ pub(crate) fn report(frames: f64) {
         v[STOOD_MOST] / 1000.0,
         v[SERVED] / frames,
         v[INSIDE] / frames,
+        v[LATE_SLOTS] / frames,
+        v[LATE_US] / 1000.0 / frames,
     );
 }
