@@ -1734,6 +1734,20 @@ struct Span {
     to: std::collections::BTreeMap<u64, u32>,
 }
 
+/// Merge the refreshes requested by late slots by host copy, not by title address:
+/// a streamed buffer can replace another copy at the same address.
+fn heap_delta_spans<'a, T: Clone + 'a>(
+    ranges: impl Iterator<Item = (u64, &'a T, u64, u64)>,
+) -> crate::host::FastMap<u64, (T, u64, u64)> {
+    let mut spans = crate::host::FastMap::default();
+    for (id, copy, from, to) in ranges {
+        let (_, start, end) = spans.entry(id).or_insert_with(|| (copy.clone(), from, to));
+        *start = (*start).min(from);
+        *end = (*end).max(to);
+    }
+    spans
+}
+
 /// Per host view heap: what each slot's buffer view reads, kept from pass to
 /// pass ([`Picks`]). A heap's entry is dropped with the heap
 /// ([`forget_heap`]). Without that, entries for destroyed heaps outlive them
@@ -4162,6 +4176,17 @@ impl State {
     /// Inside the first list of a frame that asks, or ahead of the frame in a list of its own
     /// (`crate::heapahead`).
     pub(crate) fn heap_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::host::HostHeap, list: &HostList) {
+        Self::heap_pass_inner(heap, host, list, false);
+    }
+
+    /// Catch changes after the ahead pass but before its first consuming submission. The host
+    /// list is already closed: `Shadow::refresh` only adds holds and deferred refresh requests,
+    /// which are performed at submission. Stable slots keep the requests the worker queued.
+    pub(crate) fn heap_late_changes(heap: &crate::descriptor::Heap, host: &crate::descriptor::host::HostHeap, list: &HostList) -> usize {
+        Self::heap_pass_inner(heap, host, list, true)
+    }
+
+    fn heap_pass_inner(heap: &crate::descriptor::Heap, host: &crate::descriptor::host::HostHeap, list: &HostList, delta: bool) -> usize {
         let frame = crate::frame::current();
         let started = std::time::Instant::now();
         // bandaid: this thread is in the heap pass, for the count of the `made` lock (`larp_tracy::locks`).
@@ -4223,7 +4248,12 @@ impl State {
         }
         picks.seq = seq;
         picks.ended = ended;
-        picks.passes += 1;
+        if delta && slots.is_empty() {
+            return 0;
+        }
+        if !delta {
+            picks.passes += 1;
+        }
         // In a diagnostics build, the sweep: a share of the heap's buffer
         // slots at every pass, named or not, so that each is looked at once
         // in `SWEEP_PASSES` passes. It checks the events above: a slot it
@@ -4235,7 +4265,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         let named = slots.len();
         #[cfg(feature = "diagnostics")]
-        if !all {
+        if !all && !delta {
             let share = host.buffer_slot_count().div_ceil(SWEEP_PASSES);
             let swept = host.buffer_slots_from(picks.cursor, share);
             picks.cursor = match swept.last() {
@@ -4490,6 +4520,19 @@ impl State {
         PASS_MAKING.set((0, 0));
         crate::parwaits::heap_looking(false);
         crate::parwaits::heap_looks(&looks);
+        if delta {
+            let spans = heap_delta_spans(slots.iter().filter_map(|slot| {
+                let (copy, from, to) = picks.slots.get(slot)?.copy.as_ref()?;
+                Some((copy.id(), copy, *from, *to))
+            }));
+            drop(kept);
+            // Even if this copy was refreshed by the early pass, a late view can reach bytes
+            // outside its earlier span. Do not apply the full pass's per-frame unwatched limit.
+            for (copy, from, to) in spans.into_values() {
+                copy.refresh(list, from, to - from, Ask::sized(Who::HeapViews, to - from));
+            }
+            return slots.len();
+        }
         // bandaid: how long the looks at the slots took, apart from the asks below.
         let looked = started.elapsed();
         // Per host copy, the span its picked views cover ([`Picks`]' own).
@@ -4549,6 +4592,7 @@ impl State {
                 "buffer views picked by index: those of the heap made ready"
             );
         }
+        slots.len()
     }
 
     /// For the frame listing, after a dropped dispatch's line: its group
@@ -8202,6 +8246,14 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn late_refreshes_keep_reused_copies_separate() {
+        let spans = heap_delta_spans([(1, &"old", 0x1040, 0x1080), (2, &"new", 0x1040, 0x1080), (2, &"new", 0x1020, 0x10a0)].into_iter());
+        assert_eq!(spans.len(), 2);
+        assert_eq!(spans[&1], ("old", 0x1040, 0x1080));
+        assert_eq!(spans[&2], ("new", 0x1020, 0x10a0));
+    }
 
     #[test]
     fn forgetting_a_heap_drops_only_that_heaps_picks() {

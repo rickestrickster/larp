@@ -345,6 +345,25 @@ Also on by default, each with a way to turn it off:
 - GPU breadcrumbs for one start after a device-removed crash (from larp-dilih), so a repeat names the
   command that failed: `LARP_D3D12_DRED=0` keeps them off, `LARP_D3D12_DRED=1` always on.
 
+## Checking brief T-poses or stale character poses
+
+In RR 1.0.7 ([report #11](https://github.com/rickestrickster/larp/issues/11)), the ahead-of-frame
+buffer-view pass can miss views that the title changes after the preceding present. The next
+pass sees them, so a model can be drawn with stale skinning data for a frame. This path is
+independent of the optional `extra_cpu_opt` animation hooks. The ahead pass now catches up
+changed views and their buffer ranges before its first consuming submission, without scanning
+all the unchanged views again. `LARP_PAR_WAITS=1` reports the late slot count and time on the
+`bandaid heap ahead` line.
+
+With the launcher script from this revision, use `series-x.cmd -HeapPassOrder` (or
+`series-s.cmd -HeapPassOrder`) for an A/B check. This also works with the 1.0.7 release
+binary if you replace the release's `bin\launch.ps1` with this `scripts\launch.ps1`.
+It runs the pass at the first use instead of ahead of the frame (`LARP_HEAP_AHEAD=order`),
+with the same other settings and a separate `logs\play-heap-order.log`. Compare repeated changes of the same clothes and the same cutscene
+against a normal launch. Compare **base** frame times, not FPS after frame generation; `order`
+moves the pass back onto the recording thread and can be slower. Omit `-HeapPassOrder` to return
+to the default.
+
 ## Credits
 
 - **Marvisak and the contributors of the upstream project** this is a

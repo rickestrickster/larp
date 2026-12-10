@@ -1,11 +1,12 @@
 # Starts the game with larp-rr (bin\larp.exe or bin\bandaid.exe in a release, target\release\bandaid.exe
 # in a source tree), in its window, and waits for it to end. Started by series-x.cmd (the game sees an
 # Xbox Series X) and series-s.cmd (which passes -SeriesS); both hand on -Intro, which keeps the intro video.
+# -HeapPassOrder is an A/B check: prepare buffer views at the first draw instead of at the preceding present.
 #
 # The game's program is read from game-dir.txt (configure.cmd or larp-rr.exe writes it), the rest from
 # options.ini, both in this folder, at each launch. The log is logs\play.log here (written anew at each
 # launch). Cache and save data default to cache\ and data\ in this folder (matching larp-rr.exe).
-param([switch]$Intro, [switch]$SeriesS)
+param([switch]$Intro, [switch]$SeriesS, [switch]$HeapPassOrder)
 $ErrorActionPreference = 'Stop'
 $here = Split-Path -Parent $PSScriptRoot
 
@@ -181,6 +182,7 @@ $switches = [ordered]@{
     LARP_COPY_SLABS = '1'; LARP_ONE_MAKER = '1'; LARP_BUFFER_AHEAD = '1'; LARP_PLANE_COMPOSITE = '1'; LARP_HEAP_COPY_COMPACT = '1'
 }
 foreach ($k in $switches.Keys) { Set-Item "env:$k" $switches[$k] }
+if ($HeapPassOrder) { $env:LARP_HEAP_AHEAD = 'order' }
 
 # Resolve local directories (matching larp-rr.exe defaults: cache\, data\, bin\dlss, bin\fsr).
 $binDir = Split-Path -Parent $exe
@@ -209,7 +211,7 @@ if ($opt['resolution'] -ne 'default') { $env:LARP_RESOLUTION = $opt['resolution'
 
 $logs = Join-Path $here 'logs'
 New-Item -ItemType Directory -Force $logs | Out-Null
-$log = Join-Path $logs 'play.log'
+$log = Join-Path $logs $(if ($HeapPassOrder) { 'play-heap-order.log' } else { 'play.log' })
 Set-Location $here
 $args_ = @('run', "`"$title`"", '--execute')
 if ($SeriesS) { $args_ += @('--console', 'series-s') }
